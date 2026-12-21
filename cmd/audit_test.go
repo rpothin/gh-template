@@ -1,6 +1,15 @@
 package cmd
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/rpothin/gh-template/internal/config"
@@ -150,17 +159,126 @@ func TestAuditSecurity_PrivateVulnReporting_Drift(t *testing.T) {
 	}
 }
 
-func TestAuditSecurity_PrivateVulnReporting_NilLive_Drift(t *testing.T) {
-	// If live is nil, treat private vulnerability reporting as false.
+func TestAuditSecurity_PrivateVulnReporting_NilLive_Unknown(t *testing.T) {
 	c := newAuditCollector(false, "owner/repo", "manifest.yml")
 	cfg := &config.SecuritySettings{
 		PrivateVulnerabilityReporting: boolPtr(true),
 	}
 	auditSecurity(cfg, nil, c)
 
-	if c.Report.DriftCount != 1 {
-		t.Errorf("DriftCount = %d, want 1", c.Report.DriftCount)
+	if c.Report.DriftCount != 0 || len(c.Report.Unknowns) != 1 {
+		t.Errorf("got %d drifts and %d unknowns, want 0 and 1", c.Report.DriftCount, len(c.Report.Unknowns))
 	}
+}
+
+func TestAuditSecurity_AllFieldsKnownAndUnknown(t *testing.T) {
+	fields := []struct {
+		name string
+		set  func(*config.SecuritySettings, *bool)
+	}{
+		{"dependabot_alerts", func(s *config.SecuritySettings, v *bool) { s.DependabotAlerts = v }},
+		{"dependabot_security_updates", func(s *config.SecuritySettings, v *bool) { s.DependabotSecurityUpdates = v }},
+		{"secret_scanning", func(s *config.SecuritySettings, v *bool) { s.SecretScanning = v }},
+		{"secret_scanning_push_protection", func(s *config.SecuritySettings, v *bool) { s.SecretScanningPushProtection = v }},
+		{"private_vulnerability_reporting", func(s *config.SecuritySettings, v *bool) { s.PrivateVulnerabilityReporting = v }},
+		{"dependency_graph", func(s *config.SecuritySettings, v *bool) { s.DependencyGraph = v }},
+	}
+	for _, field := range fields {
+		for _, want := range []bool{false, true} {
+			for _, got := range []*bool{nil, boolPtr(false), boolPtr(true)} {
+				cfg, live := &config.SecuritySettings{}, &config.SecuritySettings{}
+				field.set(cfg, boolPtr(want))
+				field.set(live, got)
+				c := newAuditCollector(false, "owner/repo", "manifest.yml")
+				auditSecurity(cfg, live, c)
+				if got == nil {
+					if c.Report.DriftCount != 0 || len(c.Report.Unknowns) != 1 || c.Report.Unknowns[0].Field != field.name || c.Report.Unknowns[0].Want != map[bool]string{true: "true", false: "false"}[want] {
+						t.Errorf("%s want %v, unknown: %+v", field.name, want, c.Report)
+					}
+				} else if len(c.Report.Unknowns) != 0 || (c.Report.DriftCount == 0) != (want == *got) {
+					t.Errorf("%s want %v, got %v: %+v", field.name, want, *got, c.Report)
+				}
+			}
+		}
+	}
+}
+
+func TestAuditSecurityOutputAndExit(t *testing.T) {
+	if os.Getenv("AUDIT_TEST_CHILD") == "1" {
+		repoResponse := `{}`
+		switch os.Getenv("AUDIT_TEST_STATE") {
+		case "match":
+			repoResponse = `{"security_and_analysis":{"secret_scanning":{"status":"disabled"}}}`
+		case "drift":
+			repoResponse = `{"security_and_analysis":{"secret_scanning":{"status":"enabled"}}}`
+		}
+		http.DefaultTransport = auditTestTransport(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet || req.URL.Host != "api.github.com" {
+				return nil, fmt.Errorf("unexpected request: %s %s", req.Method, req.URL)
+			}
+			body := `{}`
+			switch req.URL.Path {
+			case "/repos/owner/repo":
+				body = repoResponse
+			case "/repos/owner/repo/topics", "/repos/owner/repo/environments",
+				"/repos/owner/repo/actions/permissions", "/repos/owner/repo/actions/permissions/workflow",
+				"/repos/owner/repo/actions/variables", "/repos/owner/repo/actions/secrets",
+				"/repos/owner/repo/vulnerability-alerts", "/repos/owner/repo/private-vulnerability-reporting":
+			default:
+				return nil, fmt.Errorf("unexpected request: %s", req.URL.Path)
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})
+		auditRepo, auditManifestPath, auditFormat = "owner/repo", os.Getenv("AUDIT_TEST_MANIFEST"), os.Getenv("AUDIT_TEST_FORMAT")
+		auditCmd.Run(auditCmd, nil)
+		os.Exit(0)
+	}
+	manifest := filepath.Join(t.TempDir(), "manifest.yml")
+	if err := os.WriteFile(manifest, []byte("security:\n  secret_scanning: false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"json", "table"} {
+		for _, state := range []string{"match", "drift", "unknown"} {
+			t.Run(format+"/"+state, func(t *testing.T) {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestAuditSecurityOutputAndExit$")
+				cmd.Env = append(os.Environ(), "GH_TOKEN=audit-test-token", "GH_HOST=github.com", "AUDIT_TEST_CHILD=1", "AUDIT_TEST_FORMAT="+format, "AUDIT_TEST_STATE="+state, "AUDIT_TEST_MANIFEST="+manifest)
+				var errOutput bytes.Buffer
+				cmd.Stderr = &errOutput
+				out, err := cmd.Output()
+				exitCode := 0
+				if err != nil {
+					exitErr, ok := err.(*exec.ExitError)
+					if !ok {
+						t.Fatal(err)
+					}
+					exitCode = exitErr.ExitCode()
+				}
+				if (exitCode == 0) != (state == "match") {
+					t.Fatalf("exit = %d, state = %s", exitCode, state)
+				}
+				if format == "json" {
+					var report AuditReport
+					if err := json.Unmarshal(out, &report); err != nil {
+						t.Fatal(err)
+					}
+					if (len(report.Unknowns) == 1) != (state == "unknown") || (report.DriftCount == 1) != (state == "drift") {
+						t.Fatalf("unexpected report: %s", out)
+					}
+					if state == "unknown" && (report.Unknowns[0].Field != "secret_scanning" || report.Unknowns[0].Want != "false" || report.Unknowns[0].Section != "Security") {
+						t.Fatalf("unexpected unknown: %+v", report.Unknowns[0])
+					}
+				} else if state == "unknown" && (!strings.Contains(errOutput.String(), "secret_scanning: want false, live value unknown") || !strings.Contains(errOutput.String(), "1 unverifiable security setting")) {
+					t.Fatalf("missing unknown output: %s", &errOutput)
+				}
+			})
+		}
+	}
+}
+
+type auditTestTransport func(*http.Request) (*http.Response, error)
+
+func (f auditTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func TestAuditSecurity_DependencyGraph_Drift(t *testing.T) {
@@ -191,8 +309,8 @@ func TestAuditSecurity_NilCfgFields_NoDrift(t *testing.T) {
 	}
 	auditSecurity(cfg, live, c)
 
-	if c.Report.DriftCount != 0 {
-		t.Errorf("DriftCount = %d, want 0", c.Report.DriftCount)
+	if c.Report.DriftCount != 0 || len(c.Report.Unknowns) != 0 {
+		t.Errorf("got %d drifts and %d unknowns, want none", c.Report.DriftCount, len(c.Report.Unknowns))
 	}
 }
 

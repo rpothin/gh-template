@@ -13,8 +13,8 @@ import (
 // ─── API types ────────────────────────────────────────────────────────────────
 
 // SecurityAnalysis represents the security_and_analysis object returned by
-// GET /repos/{owner}/{repo}. It is nil when no Advanced Security features are
-// enabled or available for the repository.
+// GET /repos/{owner}/{repo}. It can be omitted when features are unavailable
+// or inaccessible.
 type SecurityAnalysis struct {
 	DependabotSecurityUpdates    *securityAnalysisEntry `json:"dependabot_security_updates"`
 	SecretScanning               *securityAnalysisEntry `json:"secret_scanning"`
@@ -29,7 +29,7 @@ type securityAnalysisEntry struct {
 // privateVulnerabilityReportingResponse is the response body for
 // GET /repos/{owner}/{repo}/private-vulnerability-reporting.
 type privateVulnerabilityReportingResponse struct {
-	Enabled bool `json:"enabled"`
+	Enabled *bool `json:"enabled"`
 }
 
 // ─── Read ─────────────────────────────────────────────────────────────────────
@@ -56,9 +56,9 @@ func GetVulnerabilityAlertsEnabled(client *gogithub.RESTClient, owner, repo stri
 
 // GetPrivateVulnerabilityReportingEnabled reports whether private vulnerability
 // reporting is enabled on the repository.
-// A 404 or 422 response is treated as "not enabled / not supported" (not an error).
+// A 404 or 422 response, or a missing enabled field, leaves the state unknown.
 // Private vulnerability reporting is primarily supported for public repositories.
-func GetPrivateVulnerabilityReportingEnabled(client *gogithub.RESTClient, owner, repo string) (bool, error) {
+func GetPrivateVulnerabilityReportingEnabled(client *gogithub.RESTClient, owner, repo string) (*bool, error) {
 	var result privateVulnerabilityReportingResponse
 	err := client.Get(
 		fmt.Sprintf("repos/%s/%s/private-vulnerability-reporting", url.PathEscape(owner), url.PathEscape(repo)),
@@ -70,41 +70,44 @@ func GetPrivateVulnerabilityReportingEnabled(client *gogithub.RESTClient, owner,
 
 	var httpErr *gogithub.HTTPError
 	if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusUnprocessableEntity) {
-		return false, nil
+		return nil, nil
 	}
-	return false, fmt.Errorf("checking private vulnerability reporting for %s/%s: %w", owner, repo, err)
+	return nil, fmt.Errorf("checking private vulnerability reporting for %s/%s: %w", owner, repo, err)
 }
 
 // RepoInfoToSecurity converts the security_and_analysis portion of a RepoInfo
 // plus the vulnerability-alerts and private-vulnerability-reporting enabled flags
 // into a SecuritySettings value.
-// Returns nil if no security data is present.
-func RepoInfoToSecurity(info *RepoInfo, vulnAlertsEnabled bool, privVulnReportingEnabled bool) *config.SecuritySettings {
+func RepoInfoToSecurity(info *RepoInfo, vulnAlertsEnabled bool, privVulnReportingEnabled *bool) *config.SecuritySettings {
 	s := &config.SecuritySettings{
 		DependabotAlerts:              boolPtr(vulnAlertsEnabled),
-		PrivateVulnerabilityReporting: boolPtr(privVulnReportingEnabled),
+		PrivateVulnerabilityReporting: privVulnReportingEnabled,
 	}
 
 	if info.SecurityAndAnalysis == nil {
-		// Only Dependabot alerts and private vulnerability reporting status are
-		// known; leave GHAS fields nil.
 		return s
 	}
 
 	sa := info.SecurityAndAnalysis
-	if sa.DependabotSecurityUpdates != nil {
-		s.DependabotSecurityUpdates = boolPtr(sa.DependabotSecurityUpdates.Status == "enabled")
-	}
-	if sa.SecretScanning != nil {
-		s.SecretScanning = boolPtr(sa.SecretScanning.Status == "enabled")
-	}
-	if sa.SecretScanningPushProtection != nil {
-		s.SecretScanningPushProtection = boolPtr(sa.SecretScanningPushProtection.Status == "enabled")
-	}
-	if sa.DependencyGraph != nil {
-		s.DependencyGraph = boolPtr(sa.DependencyGraph.Status == "enabled")
-	}
+	s.DependabotSecurityUpdates = securityStatus(sa.DependabotSecurityUpdates)
+	s.SecretScanning = securityStatus(sa.SecretScanning)
+	s.SecretScanningPushProtection = securityStatus(sa.SecretScanningPushProtection)
+	s.DependencyGraph = securityStatus(sa.DependencyGraph)
 	return s
+}
+
+func securityStatus(entry *securityAnalysisEntry) *bool {
+	if entry == nil {
+		return nil
+	}
+	switch entry.Status {
+	case "enabled":
+		return boolPtr(true)
+	case "disabled":
+		return boolPtr(false)
+	default:
+		return nil
+	}
 }
 
 // ─── Write ────────────────────────────────────────────────────────────────────

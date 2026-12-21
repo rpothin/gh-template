@@ -88,7 +88,17 @@ gh template audit --repo owner/repo --format json
 ```
 
 In JSON mode, the report includes `repo`, `manifest`, `drift_count`, `drifts`,
-and `warnings`.
+`warnings`, and `unknowns`. Each unknown identifies a configured security
+field whose live value could not be verified and includes its desired value.
+Unknown values are not counted as confirmed drift. Audit exits with code 1 if
+there is drift or any unknown security value, and 0 only if neither is present.
+Warnings alone do not change the exit code.
+
+Security values omitted by GitHub or returned with an unrecognized status are
+unknown, not disabled. Private vulnerability reporting is also unknown when
+its response omits `enabled` or the endpoint returns 404 or 422. Dependabot
+alerts retain the endpoint's existing 404-as-disabled behavior. A snapshot
+omits unknown security fields rather than recording them as disabled.
 
 Audit checks the following sections: settings, topics, environments, actions
 permissions, variables, secrets, security, and common files.
