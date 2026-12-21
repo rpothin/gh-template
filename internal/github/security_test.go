@@ -150,6 +150,36 @@ func (f securityRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	return f(req)
 }
 
+func TestGetVulnerabilityAlertsEnabled(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		want    bool
+		wantErr bool
+	}{
+		{"enabled", 204, true, false},
+		{"disabled", 404, false, false},
+		{"forbidden", 403, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := api.NewRESTClient(api.ClientOptions{
+				Host: "github.com", AuthToken: "test",
+				Transport: securityRoundTripper(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: tt.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: req}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := GetVulnerabilityAlertsEnabled(client, "owner", "repo")
+			if (err != nil) != tt.wantErr || got != tt.want {
+				t.Fatalf("got %v, error %v; want %v, error %v", got, err, tt.want, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestGetPrivateVulnerabilityReportingEnabled(t *testing.T) {
 	tests := []struct {
 		name    string

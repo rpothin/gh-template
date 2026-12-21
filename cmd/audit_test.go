@@ -217,17 +217,22 @@ func TestAuditSecurityOutputAndExit(t *testing.T) {
 				return nil, fmt.Errorf("unexpected request: %s %s", req.Method, req.URL)
 			}
 			body := `{}`
+			status := http.StatusOK
 			switch req.URL.Path {
 			case "/repos/owner/repo":
 				body = repoResponse
+			case "/repos/owner/repo/private-vulnerability-reporting":
+				if os.Getenv("AUDIT_TEST_STATE") == "private-unknown" {
+					status = http.StatusNotFound
+				}
 			case "/repos/owner/repo/topics", "/repos/owner/repo/environments",
 				"/repos/owner/repo/actions/permissions", "/repos/owner/repo/actions/permissions/workflow",
 				"/repos/owner/repo/actions/variables", "/repos/owner/repo/actions/secrets",
-				"/repos/owner/repo/vulnerability-alerts", "/repos/owner/repo/private-vulnerability-reporting":
+				"/repos/owner/repo/vulnerability-alerts":
 			default:
 				return nil, fmt.Errorf("unexpected request: %s", req.URL.Path)
 			}
-			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 		})
 		auditRepo, auditManifestPath, auditFormat = "owner/repo", os.Getenv("AUDIT_TEST_MANIFEST"), os.Getenv("AUDIT_TEST_FORMAT")
 		auditCmd.Run(auditCmd, nil)
@@ -237,11 +242,19 @@ func TestAuditSecurityOutputAndExit(t *testing.T) {
 	if err := os.WriteFile(manifest, []byte("security:\n  secret_scanning: false\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	privateManifest := filepath.Join(t.TempDir(), "private.yml")
+	if err := os.WriteFile(privateManifest, []byte("security:\n  private_vulnerability_reporting: false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, format := range []string{"json", "table"} {
-		for _, state := range []string{"match", "drift", "unknown"} {
+		for _, state := range []string{"match", "drift", "unknown", "private-unknown"} {
 			t.Run(format+"/"+state, func(t *testing.T) {
 				cmd := exec.Command(os.Args[0], "-test.run=^TestAuditSecurityOutputAndExit$")
-				cmd.Env = append(os.Environ(), "GH_TOKEN=audit-test-token", "GH_HOST=github.com", "AUDIT_TEST_CHILD=1", "AUDIT_TEST_FORMAT="+format, "AUDIT_TEST_STATE="+state, "AUDIT_TEST_MANIFEST="+manifest)
+				manifestPath, unknownField := manifest, "secret_scanning"
+				if state == "private-unknown" {
+					manifestPath, unknownField = privateManifest, "private_vulnerability_reporting"
+				}
+				cmd.Env = append(os.Environ(), "GH_TOKEN=audit-test-token", "GH_HOST=github.com", "AUDIT_TEST_CHILD=1", "AUDIT_TEST_FORMAT="+format, "AUDIT_TEST_STATE="+state, "AUDIT_TEST_MANIFEST="+manifestPath)
 				var errOutput bytes.Buffer
 				cmd.Stderr = &errOutput
 				out, err := cmd.Output()
@@ -261,13 +274,14 @@ func TestAuditSecurityOutputAndExit(t *testing.T) {
 					if err := json.Unmarshal(out, &report); err != nil {
 						t.Fatal(err)
 					}
-					if (len(report.Unknowns) == 1) != (state == "unknown") || (report.DriftCount == 1) != (state == "drift") {
+					isUnknown := state == "unknown" || state == "private-unknown"
+					if (len(report.Unknowns) == 1) != isUnknown || (report.DriftCount == 1) != (state == "drift") {
 						t.Fatalf("unexpected report: %s", out)
 					}
-					if state == "unknown" && (report.Unknowns[0].Field != "secret_scanning" || report.Unknowns[0].Want != "false" || report.Unknowns[0].Section != "Security") {
+					if isUnknown && (report.Unknowns[0].Field != unknownField || report.Unknowns[0].Want != "false" || report.Unknowns[0].Section != "Security") {
 						t.Fatalf("unexpected unknown: %+v", report.Unknowns[0])
 					}
-				} else if state == "unknown" && (!strings.Contains(errOutput.String(), "secret_scanning: want false, live value unknown") || !strings.Contains(errOutput.String(), "1 unverifiable security setting")) {
+				} else if (state == "unknown" || state == "private-unknown") && (!strings.Contains(errOutput.String(), unknownField+": want false, live value unknown") || !strings.Contains(errOutput.String(), "1 unverifiable security setting")) {
 					t.Fatalf("missing unknown output: %s", &errOutput)
 				}
 			})
