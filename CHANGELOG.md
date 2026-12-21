@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Audit reports configured security values that cannot be verified in an
+  `unknowns` JSON array or table output, and exits with code 1 instead of
+  treating them as false. Unknowns are distinct from confirmed drift.
+- Snapshots omit unknown security values instead of recording them as false.
+
 ## [0.1.2] - 2026-05-17
 
 ### Added

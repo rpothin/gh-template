@@ -7,8 +7,8 @@ help. This page lists every command and flag.
 
 | Code | Meaning |
 |---:|---|
-| 0 | Command completed successfully. For `audit`, no drift was detected. |
-| 1 | Command failed. For `audit`, this also means drift was detected. |
+| 0 | Command completed successfully. For `audit`, no drift or unknown configured security values were detected. |
+| 1 | Command failed. For `audit`, this also means drift was detected or a configured security value could not be verified. |
 
 ## `create`
 
@@ -63,6 +63,10 @@ gh template snapshot --repo owner/repo --output ./template-metadata.yml
 gh template snapshot --repo owner/repo --output ./manifests/
 ```
 
+Snapshots omit security fields whose live values could not be determined. An
+omitted field is not evidence that the feature is disabled, and an audit using
+that snapshot will not check the omitted field.
+
 ## `audit`
 
 Audit a repository against a template manifest.
@@ -88,7 +92,22 @@ gh template audit --repo owner/repo --format json
 ```
 
 In JSON mode, the report includes `repo`, `manifest`, `drift_count`, `drifts`,
-and `warnings`.
+`warnings`, and `unknowns`. Each unknown identifies a configured security
+field whose live value could not be verified and includes its desired value.
+Unknown values are not counted as confirmed drift. Audit exits with code 1 if
+there is drift or any unknown security value, and 0 only if neither is present.
+Warnings alone do not change the exit code.
+
+Security values omitted by GitHub or returned with an unrecognized status are
+unknown, not disabled. Private vulnerability reporting is also unknown when
+its response omits `enabled` or the endpoint returns 404 or 422. Dependabot
+alerts retain the endpoint's existing 404-as-disabled behavior. A snapshot
+omits unknown security fields rather than recording them as disabled.
+
+For an unknown value, check the repository's feature availability and the
+credentials' access, then audit again. Sync may not make an unavailable feature
+verifiable. Remove a field from the manifest only if it should no longer be
+checked; an omitted field is not evidence of compliance.
 
 Audit checks the following sections: settings, topics, environments, actions
 permissions, variables, secrets, security, and common files.

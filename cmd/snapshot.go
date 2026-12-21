@@ -68,14 +68,14 @@ Use the snapshot as a starting point for a template manifest:
 		}
 
 		var (
-			repoInfo       *ghapi.RepoInfo
-			topics         []string
-			envs           []config.Environment
+			repoInfo        *ghapi.RepoInfo
+			topics          []string
+			envs            []config.Environment
 			actionsSettings *config.ActionsSettings
 			repoVars        []config.EnvironmentVariable
 			repoSecrets     []config.EnvironmentSecret
 			vulnAlerts      bool
-			privVulnRep     bool
+			privVulnRep     *bool
 			repoErr         error
 			topicsErr       error
 			envsErr         error

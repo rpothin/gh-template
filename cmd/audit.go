@@ -33,6 +33,13 @@ type AuditWarning struct {
 	Message string `json:"message"`
 }
 
+// AuditUnknown identifies a configured setting whose live value is unavailable.
+type AuditUnknown struct {
+	Section string `json:"section"`
+	Field   string `json:"field"`
+	Want    string `json:"want"`
+}
+
 // AuditReport is the full structured result of an audit run.
 type AuditReport struct {
 	Repo       string           `json:"repo"`
@@ -40,6 +47,7 @@ type AuditReport struct {
 	DriftCount int              `json:"drift_count"`
 	Drifts     []AuditDriftItem `json:"drifts"`
 	Warnings   []AuditWarning   `json:"warnings"`
+	Unknowns   []AuditUnknown   `json:"unknowns"`
 }
 
 // --- Audit collector ---------------------------------------------------------
@@ -60,6 +68,7 @@ func newAuditCollector(tableMode bool, repo, manifest string) *auditCollector {
 			Manifest: manifest,
 			Drifts:   []AuditDriftItem{},
 			Warnings: []AuditWarning{},
+			Unknowns: []AuditUnknown{},
 		},
 	}
 }
@@ -133,6 +142,17 @@ func (c *auditCollector) warn(msg string) {
 	}
 }
 
+func (c *auditCollector) unknown(field string, want bool) {
+	c.Report.Unknowns = append(c.Report.Unknowns, AuditUnknown{
+		Section: c.section,
+		Field:   field,
+		Want:    fmt.Sprintf("%v", want),
+	})
+	if c.tableMode {
+		ui.Error("%s: want %v, live value unknown (cannot verify)", field, want)
+	}
+}
+
 func (c *auditCollector) info(msg string) {
 	if c.tableMode {
 		ui.Info("  %s", msg)
@@ -165,7 +185,7 @@ drift.
 
 Use --format json to get a machine-readable report suitable for CI pipelines
 and automated drift detection. A non-zero exit code is returned when drift is
-detected, regardless of output format.
+detected or a configured security value cannot be verified.
 
 To apply the manifest settings to a drifted repository, run:
   gh template sync --repo owner/repo`,
@@ -214,23 +234,23 @@ To apply the manifest settings to a drifted repository, run:
 		}
 
 		var (
-			liveRepo      *ghapi.RepoInfo
-			liveTopics    []string
-			liveEnvs      []config.Environment
-			liveActions   *config.ActionsSettings
-			liveVars      []config.EnvironmentVariable
-			liveSecrets   []config.EnvironmentSecret
-			vulnAlerts    bool
-			privVulnRep   bool
-			repoErr       error
-			topicsErr     error
-			envErr        error
-			actionsErr    error
-			varsErr       error
-			secretsErr    error
-			vulnAlertsErr error
+			liveRepo       *ghapi.RepoInfo
+			liveTopics     []string
+			liveEnvs       []config.Environment
+			liveActions    *config.ActionsSettings
+			liveVars       []config.EnvironmentVariable
+			liveSecrets    []config.EnvironmentSecret
+			vulnAlerts     bool
+			privVulnRep    *bool
+			repoErr        error
+			topicsErr      error
+			envErr         error
+			actionsErr     error
+			varsErr        error
+			secretsErr     error
+			vulnAlertsErr  error
 			privVulnRepErr error
-			fetchWaiter   sync.WaitGroup
+			fetchWaiter    sync.WaitGroup
 		)
 
 		fetchWaiter.Add(8)
@@ -301,24 +321,37 @@ To apply the manifest settings to a drifted repository, run:
 		auditRepoVarsSecrets(manifest.Variables, manifest.Secrets, liveVars, liveSecrets, c)
 		auditCommonFiles(manifest.CommonFiles, manifest.Template, owner, repo, client, c)
 
-		if !tableMode {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			_ = enc.Encode(c.Report)
+		if finishAudit(c) != 0 {
+			os.Exit(1)
 		}
-
-		if c.Report.DriftCount == 0 {
-			if tableMode {
-				ui.SummaryLine("Summary: ✓ No drift detected. %s matches config.", auditRepo)
-			}
-			return
-		}
-
-		if tableMode {
-			ui.SummaryLine("Summary: %d drift(s) detected in %s", c.Report.DriftCount, auditRepo)
-		}
-		os.Exit(1)
 	},
+}
+
+func finishAudit(c *auditCollector) int {
+	if !c.tableMode {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(c.Report); err != nil {
+			ui.Error("writing audit report: %v", err)
+			return 1
+		}
+	}
+
+	unknownCount := len(c.Report.Unknowns)
+	if c.Report.DriftCount == 0 && unknownCount == 0 {
+		if c.tableMode {
+			ui.SummaryLine("Summary: ✓ No drift detected. %s matches config.", c.Report.Repo)
+		}
+		return 0
+	}
+	if c.tableMode {
+		if unknownCount > 0 {
+			ui.SummaryLine("Summary: %d drift(s), %d unverifiable security setting(s) in %s", c.Report.DriftCount, unknownCount, c.Report.Repo)
+		} else {
+			ui.SummaryLine("Summary: %d drift(s) detected in %s", c.Report.DriftCount, c.Report.Repo)
+		}
+	}
+	return 1
 }
 
 func init() {
@@ -641,41 +674,26 @@ func auditSecurity(cfg, live *config.SecuritySettings, c *auditCollector) {
 		return
 	}
 
-	liveAlerts := false
-	if live != nil && live.DependabotAlerts != nil {
-		liveAlerts = *live.DependabotAlerts
+	if live == nil {
+		live = &config.SecuritySettings{}
 	}
-	compareBoolSetting("dependabot_alerts", cfg.DependabotAlerts, liveAlerts, c)
+	compareSecuritySetting("dependabot_alerts", cfg.DependabotAlerts, live.DependabotAlerts, c)
+	compareSecuritySetting("dependabot_security_updates", cfg.DependabotSecurityUpdates, live.DependabotSecurityUpdates, c)
+	compareSecuritySetting("secret_scanning", cfg.SecretScanning, live.SecretScanning, c)
+	compareSecuritySetting("secret_scanning_push_protection", cfg.SecretScanningPushProtection, live.SecretScanningPushProtection, c)
+	compareSecuritySetting("private_vulnerability_reporting", cfg.PrivateVulnerabilityReporting, live.PrivateVulnerabilityReporting, c)
+	compareSecuritySetting("dependency_graph", cfg.DependencyGraph, live.DependencyGraph, c)
+}
 
-	var liveUpdates bool
-	if live != nil && live.DependabotSecurityUpdates != nil {
-		liveUpdates = *live.DependabotSecurityUpdates
+func compareSecuritySetting(field string, want, got *bool, c *auditCollector) {
+	if want == nil {
+		return
 	}
-	compareBoolSetting("dependabot_security_updates", cfg.DependabotSecurityUpdates, liveUpdates, c)
-
-	var liveScanning bool
-	if live != nil && live.SecretScanning != nil {
-		liveScanning = *live.SecretScanning
+	if got == nil {
+		c.unknown(field, *want)
+		return
 	}
-	compareBoolSetting("secret_scanning", cfg.SecretScanning, liveScanning, c)
-
-	var livePushProtection bool
-	if live != nil && live.SecretScanningPushProtection != nil {
-		livePushProtection = *live.SecretScanningPushProtection
-	}
-	compareBoolSetting("secret_scanning_push_protection", cfg.SecretScanningPushProtection, livePushProtection, c)
-
-	var livePrivVulnRep bool
-	if live != nil && live.PrivateVulnerabilityReporting != nil {
-		livePrivVulnRep = *live.PrivateVulnerabilityReporting
-	}
-	compareBoolSetting("private_vulnerability_reporting", cfg.PrivateVulnerabilityReporting, livePrivVulnRep, c)
-
-	var liveDependencyGraph bool
-	if live != nil && live.DependencyGraph != nil {
-		liveDependencyGraph = *live.DependencyGraph
-	}
-	compareBoolSetting("dependency_graph", cfg.DependencyGraph, liveDependencyGraph, c)
+	compareBoolSetting(field, want, *got, c)
 }
 
 func auditRepoVarsSecrets(cfgVars []config.EnvironmentVariable, cfgSecrets []config.EnvironmentSecret, liveVars []config.EnvironmentVariable, liveSecrets []config.EnvironmentSecret, c *auditCollector) {

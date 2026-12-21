@@ -97,7 +97,9 @@ Use JSON output to make drift checks scriptable:
 gh template audit --repo owner/repo --manifest ./template-metadata.yml --format json
 ```
 
-The command exits with code 0 when no drift is found and 1 when drift is found.
+The command exits with code 0 when there is no drift and all configured
+security values are verifiable. It exits with code 1 for drift, an unknown
+configured security value, or a command error.
 
 ## Publish a template manifest
 

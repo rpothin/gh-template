@@ -69,8 +69,9 @@ secret value.
 gh template audit --repo owner/my-new-repo --manifest ./template-metadata.yml
 ```
 
-`audit` exits with code 0 when no drift is found. It exits with code 1 when
-drift is found or when the command cannot complete.
+`audit` exits with code 0 when no drift or unknown configured security values
+are found. It exits with code 1 when drift is found, a configured security
+value cannot be verified, or the command cannot complete.
 
 For CI-friendly output:
 

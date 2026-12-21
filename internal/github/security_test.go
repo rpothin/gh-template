@@ -1,8 +1,12 @@
 package github
 
 import (
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/rpothin/gh-template/internal/config"
 )
 
@@ -13,7 +17,7 @@ func saEntry(status string) *securityAnalysisEntry {
 
 func TestRepoInfoToSecurity_NilSecurityAndAnalysis(t *testing.T) {
 	info := &RepoInfo{SecurityAndAnalysis: nil}
-	s := RepoInfoToSecurity(info, true, false)
+	s := RepoInfoToSecurity(info, true, boolPtr(false))
 
 	if s == nil {
 		t.Fatal("RepoInfoToSecurity() = nil, want non-nil")
@@ -48,7 +52,7 @@ func TestRepoInfoToSecurity_FullSecurityAndAnalysis(t *testing.T) {
 			DependencyGraph:              saEntry("enabled"),
 		},
 	}
-	s := RepoInfoToSecurity(info, true, true)
+	s := RepoInfoToSecurity(info, true, boolPtr(true))
 
 	if s == nil {
 		t.Fatal("RepoInfoToSecurity() = nil, want non-nil")
@@ -77,21 +81,27 @@ func TestRepoInfoToSecurity_FullSecurityAndAnalysis(t *testing.T) {
 	}
 }
 
-func TestRepoInfoToSecurity_UnknownStatus_TreatedAsFalse(t *testing.T) {
-	// Any status string other than "enabled" must resolve to false.
+func TestRepoInfoToSecurity_UnknownStatus(t *testing.T) {
 	info := &RepoInfo{
 		SecurityAndAnalysis: &SecurityAnalysis{
-			SecretScanning: saEntry("not_available"),
-			DependencyGraph: saEntry(""),
+			DependabotSecurityUpdates:    saEntry("not_available"),
+			SecretScanning:               saEntry("not_available"),
+			SecretScanningPushProtection: saEntry(""),
+			DependencyGraph:              saEntry(""),
 		},
 	}
-	s := RepoInfoToSecurity(info, false, false)
+	s := RepoInfoToSecurity(info, false, nil)
 
-	if s.SecretScanning == nil || *s.SecretScanning != false {
-		t.Errorf("SecretScanning = %v for status 'not_available', want false", s.SecretScanning)
-	}
-	if s.DependencyGraph == nil || *s.DependencyGraph != false {
-		t.Errorf("DependencyGraph = %v for empty status, want false", s.DependencyGraph)
+	for name, got := range map[string]*bool{
+		"dependabot_security_updates":     s.DependabotSecurityUpdates,
+		"secret_scanning":                 s.SecretScanning,
+		"secret_scanning_push_protection": s.SecretScanningPushProtection,
+		"dependency_graph":                s.DependencyGraph,
+		"private_vulnerability_reporting": s.PrivateVulnerabilityReporting,
+	} {
+		if got != nil {
+			t.Errorf("%s = %v, want unknown", name, *got)
+		}
 	}
 }
 
@@ -102,7 +112,7 @@ func TestRepoInfoToSecurity_NilIndividualSAEntries(t *testing.T) {
 			// all fields left nil
 		},
 	}
-	s := RepoInfoToSecurity(info, false, false)
+	s := RepoInfoToSecurity(info, false, boolPtr(false))
 
 	if s.DependabotSecurityUpdates != nil {
 		t.Errorf("DependabotSecurityUpdates = %v, want nil for absent entry", s.DependabotSecurityUpdates)
@@ -115,6 +125,96 @@ func TestRepoInfoToSecurity_NilIndividualSAEntries(t *testing.T) {
 	}
 	if s.DependencyGraph != nil {
 		t.Errorf("DependencyGraph = %v, want nil for absent entry", s.DependencyGraph)
+	}
+}
+
+func TestRepoInfoToSecurity_UnknownsOmittedFromSnapshot(t *testing.T) {
+	info := &RepoInfo{SecurityAndAnalysis: &SecurityAnalysis{
+		SecretScanning:  saEntry("not_available"),
+		DependencyGraph: saEntry("disabled"),
+	}}
+	security := RepoInfoToSecurity(info, true, nil)
+	output, err := config.ManifestToYAML(&config.Manifest{Security: security})
+	if err != nil {
+		t.Fatal(err)
+	}
+	yaml := string(output)
+	if strings.Contains(yaml, "secret_scanning:") || strings.Contains(yaml, "private_vulnerability_reporting:") || !strings.Contains(yaml, "dependency_graph: false") {
+		t.Fatalf("unexpected snapshot: %s", yaml)
+	}
+}
+
+type securityRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f securityRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestGetVulnerabilityAlertsEnabled(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		want    bool
+		wantErr bool
+	}{
+		{"enabled", 204, true, false},
+		{"disabled", 404, false, false},
+		{"forbidden", 403, false, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := api.NewRESTClient(api.ClientOptions{
+				Host: "github.com", AuthToken: "test",
+				Transport: securityRoundTripper(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: tt.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: req}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := GetVulnerabilityAlertsEnabled(client, "owner", "repo")
+			if (err != nil) != tt.wantErr || got != tt.want {
+				t.Fatalf("got %v, error %v; want %v, error %v", got, err, tt.want, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestGetPrivateVulnerabilityReportingEnabled(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		want    *bool
+		wantErr bool
+	}{
+		{"enabled", 200, `{"enabled":true}`, boolPtr(true), false},
+		{"disabled", 200, `{"enabled":false}`, boolPtr(false), false},
+		{"missing", 200, `{}`, nil, false},
+		{"null", 200, `{"enabled":null}`, nil, false},
+		{"not found", 404, `{}`, nil, false},
+		{"unsupported", 422, `{}`, nil, false},
+		{"forbidden", 403, `{}`, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := api.NewRESTClient(api.ClientOptions{
+				Host: "github.com", AuthToken: "test",
+				Transport: securityRoundTripper(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: tt.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tt.body)), Request: req}, nil
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := GetPrivateVulnerabilityReportingEnabled(client, "owner", "repo")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v, want error %v", err, tt.wantErr)
+			}
+			if (got == nil) != (tt.want == nil) || (got != nil && *got != *tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -155,7 +255,7 @@ func TestRepoInfoToSecurity_RepoInfoToSettings_Roundtrip(t *testing.T) {
 
 func TestRepoUpdatePayload_IncludesOnlyNonNilFields(t *testing.T) {
 	cfg := config.RepoSettings{
-		HasWiki:   boolPtr(true),
+		HasWiki:    boolPtr(true),
 		Visibility: "private",
 	}
 	p := repoUpdatePayload(cfg)

@@ -177,7 +177,7 @@ secrets:
 | `dependabot_security_updates` | bool | `true`, `false` | Enable Dependabot security update pull requests. |
 | `secret_scanning` | bool | `true`, `false` | Enable secret scanning where available. |
 | `secret_scanning_push_protection` | bool | `true`, `false` | Enable push protection where available. |
-| `private_vulnerability_reporting` | bool | `true`, `false` | Enable private vulnerability reporting. Primarily available for public repositories; silently treated as unsupported (not an error) for private repositories or organisations where the feature is unavailable. |
+| `private_vulnerability_reporting` | bool | `true`, `false` | Enable private vulnerability reporting. Primarily available for public repositories. Audit reports the value as unknown if the API omits it or returns 404 or 422. |
 | `dependency_graph` | bool | `true`, `false` | Enable the dependency graph. Always enabled for public repositories; setting this to `false` on a public repository may have no effect. |
 
 Secret scanning fields are always available for public repositories. Private
