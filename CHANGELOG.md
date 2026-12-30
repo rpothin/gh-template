@@ -7,12 +7,34 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
 ### Changed
 
 - Audit reports configured security values that cannot be verified in an
   `unknowns` JSON array or table output, and exits with code 1 instead of
-  treating them as false. Unknowns are distinct from confirmed drift.
-- Snapshots omit unknown security values instead of recording them as false.
+  treating them as false. Unknowns are distinct from confirmed drift
+  (**behavior change**: an audit with `drift_count` 0 can now exit with code 1;
+  read `drift_count` and `unknowns` from `--format json` to tell them apart).
+- Snapshots omit unknown security values instead of recording them as false
+  (**behavior change**: an omitted field is not evidence that the feature is
+  disabled, and audit does not check fields missing from the manifest).
+
+### Known limitations
+
+- `dependabot_alerts` still treats a 404 from the `vulnerability-alerts`
+  endpoint as disabled rather than unknown. GitHub returns 404 both when alerts
+  are disabled and when the credentials cannot read the setting, so a disabled
+  result for this field may need confirming separately.
+
+## [0.1.3] - 2026-05-21
+
+### Added
+
+- `common_files` manifest section: `sync` copies the listed files and
+  directories from the template repository, and `audit` reports missing or
+  changed files as drift.
+- Unit tests for the extension packages and a CI workflow that runs them.
 
 ## [0.1.2] - 2026-05-17
 
@@ -72,7 +94,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `--include-archived` for `list` and `search`.
 - Strict YAML parsing and enum validation.
 
-[Unreleased]: https://github.com/rpothin/gh-template/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/rpothin/gh-template/compare/v0.2.0...HEAD
 [0.1.0]: https://github.com/rpothin/gh-template/releases/tag/v0.1.0
 [0.1.1]: https://github.com/rpothin/gh-template/releases/tag/v0.1.1
 [0.1.2]: https://github.com/rpothin/gh-template/compare/v0.1.1...v0.1.2
+[0.1.3]: https://github.com/rpothin/gh-template/compare/v0.1.2...v0.1.3
+[0.2.0]: https://github.com/rpothin/gh-template/compare/v0.1.3...v0.2.0
